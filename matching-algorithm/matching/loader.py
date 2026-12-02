@@ -6,17 +6,26 @@ an export or API, replace or extend this module; the scoring code does not chang
 
 Fields that are not in the 1DGR ERD are read from `proposed_*` columns first, then
 from the plain name, so either works.
+
+Schema 11.12 (work_preference, residency labels, FCRA dates, pay_min/pay_max, availability_date) is mapped below; older exports still load.
 """
+
 from __future__ import annotations
 import csv
 import json
+import re
+from datetime import date
 from pathlib import Path
 from typing import Any, Optional
 
+from .config import MatchConfig
 from .models import Candidate, Company, Dataset, EducationEntry, Job, WorkEntry
 from .normalize import parse_date, parse_days
 
 TABLES = ["users", "student_profiles", "student_higher_education", "company_profiles", "job_postings", "expected_matches"]
+
+_HOURS_PER_YEAR = MatchConfig().hours_per_year
+_ARRANGEMENTS = {"remote", "hybrid", "on-site", "onsite", "on site"}
 
 
 # ------------------------------------------------------------------ reading files
@@ -89,6 +98,118 @@ def _names(items) -> list[str]:
     return [x for x in out if x]
 
 
+def _has_arrangement(text: str) -> bool:
+    return any(p.strip().lower() in _ARRANGEMENTS for p in (text or "").split(","))
+
+
+def _arrangement_and_employment(row: dict) -> tuple[str, str]:
+    wt, wp = row.get("work_type") or "", row.get("work_preference") or ""
+    if _has_arrangement(wp) and not _has_arrangement(wt):
+        return wp, wt
+    return wt, wp
+
+
+def _residency(v) -> Optional[str]:
+    s = (str(v) if v is not None else "").strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.upper() in ("CITIZEN", "PERMANENT_RESIDENT", "VISA_HOLDER", "OTHER"):
+        return low.upper()
+    if "prefer not" in low:
+        return None
+    if "permanent resident" in low or "green card" in low:
+        return "PERMANENT_RESIDENT"
+    if "not authorized" in low:
+        return "OTHER"
+    if "no sponsorship" in low:
+        return "CITIZEN"
+    if "sponsorship" in low:
+        return "VISA_HOLDER"
+    return "OTHER"
+
+
+def _job_search_status(v) -> Optional[str]:
+    s = (str(v) if v is not None else "").strip()
+    return s.replace("_", " ").lower() if s else None
+
+
+def _fcra(row: dict) -> Optional[bool]:
+    cols = [c for c in ("fcra_disclosure_accepted_at", "fcra_disclosure_accepted_version") if c in row]
+    if cols:
+        return any(row.get(c) not in (None, "") for c in cols)
+    return _bool(_first(row, "proposed_fcra_consent", "fcra_consent"))
+
+
+def _annual(pay_type, value) -> Optional[float]:
+    v = _num(value)
+    if v is None:
+        return None
+    t = (pay_type or "").strip().lower()
+    if t == "hourly" or (t == "contract" and v < 1000):
+        return v * _HOURS_PER_YEAR
+    return v
+
+
+def _money(x: float) -> str:
+    return f"{x:,.2f}".rstrip("0").rstrip(".")
+
+
+def _pay_text(pay_type, lo, hi) -> str:
+    lo, hi = _num(lo), _num(hi)
+    if lo is None and hi is None:
+        return ""
+    t = (pay_type or "").strip().lower()
+    top = hi if hi is not None else lo
+    unit = "per hour" if t == "hourly" or (t != "salary" and top < 1000) else "per year"
+    if lo is not None and hi is not None and lo != hi:
+        return f"${_money(lo)} - ${_money(hi)} {unit}"
+    if hi is None:
+        return f"${_money(lo)}+ {unit}"
+    return f"${_money(top)} {unit}"
+
+
+_PRESET_AVAILABILITY = {"less than a week": "ASAP", "1+ week": "Within 1 week",
+                        "2+ weeks": "Within 2 weeks", "30+ days": "Within 1 month"}
+
+
+def _availability(row: dict) -> str:
+    d = row.get("availability_date")
+    if d not in (None, ""):
+        return str(d)[:10]
+    s = str(row.get("availability_period") or "").strip()
+    low = s.lower()
+    if low in _PRESET_AVAILABILITY:
+        return _PRESET_AVAILABILITY[low]
+    return re.sub(r"^after\s+", "", s, flags=re.I)      # "After March 2027" -> "March 2027"
+
+
+def _experience(row: dict) -> str:
+    exp = row.get("experience")
+    if exp:
+        return exp
+    items = [i for i in _list(row.get("industry_experience")) if isinstance(i, dict)]
+    years = [y for y in (_num(i.get("minYears")) for i in items) if y is not None]
+    if not years:
+        return ""
+    y = max(years)
+    return "NO_EXPERIENCE" if y <= 0 else "1_2_YEARS" if y < 3 else "3_5_YEARS" if y < 5 else "5_PLUS_YEARS"
+
+
+def _posting_status(row: dict) -> str:
+    status = (row.get("status") or "open").strip()
+    if status.lower() == "active":
+        return "unlisted" if _bool(row.get("is_unlisted")) else "open"
+    return status
+
+
+def _split_posting_work_type(raw: str) -> tuple[str, str]:
+    parts = [p.strip() for p in re.split(r"\s*[·•]\s*", raw or "")]
+    if len(parts) == 2:
+        return parts[0], parts[1]
+    return "", raw or ""
+
+
 # ------------------------------------------------------------------ mapping
 def _candidate(row: dict, edu: list[EducationEntry]) -> Candidate:
     first = _first(row, "preferred_name", "legal_first_name", default="")
@@ -100,21 +221,25 @@ def _candidate(row: dict, edu: list[EducationEntry]) -> Candidate:
         work.append(WorkEntry(title=w.get("title", ""), description=w.get("description", ""),
                               start=parse_date(w.get("start")), end=parse_date(w.get("end")),
                               is_current=end_raw in ("present", "current", "")))
+    arrangement, employment = _arrangement_and_employment(row)
+    target = _annual(row.get("pay_type"), row.get("pay_min"))
+    if target is None:
+        target = _num(row.get("target_compensation"))
     return Candidate(
         profile_id=row["profile_id"], user_id=row["user_id"],
         display_name=f"{first} {row.get('legal_last_name') or ''}".strip(),
         open_to_work=_bool(row.get("open_to_work_status")),
-        job_search_status=_first(row, "proposed_job_search_status", "job_search_status"),
-        fcra_consent=_bool(_first(row, "proposed_fcra_consent", "fcra_consent")),
-        residency=_first(row, "residency"),
+        job_search_status=_job_search_status(_first(row, "proposed_job_search_status", "job_search_status")),
+        fcra_consent=_fcra(row),
+        residency=_residency(row.get("residency")),
         bio=row.get("bio") or "",
         location=row.get("location") or "",
         willing_to_relocate=_bool(_first(row, "proposed_willing_to_relocate", "willing_to_relocate")),
-        work_type=row.get("work_type") or "",
-        employment_type=row.get("work_preference") or "",
-        target_compensation=_num(row.get("target_compensation")),
-        availability=row.get("availability_period") or "",
-        experience=row.get("experience") or "",
+        work_type=arrangement,
+        employment_type=employment,
+        target_compensation=target,
+        availability=_availability(row),
+        experience=_experience(row),
         highest_education=row.get("highest_education") or "",
         education=edu,
         industry_interests=_list(row.get("industry_interests")),
@@ -147,22 +272,30 @@ def _job(row: dict) -> Job:
     req = row.get("application_requirements") or {}
     if isinstance(req, str):
         req = _decode(req) or {}
+    types, arrangements = _split_posting_work_type(row.get("work_type") or "")
+    employment = types or _first(row, "proposed_employment_type", "employment_type", default="")
+    salary = _pay_text(row.get("pay_type"), row.get("pay_min"), row.get("pay_max")) or str(row.get("salary") or "")
+    start = parse_date(_first(row, "hire_by_date", "proposed_start_date", "start_date"))
+    time_to_fill = parse_days(row.get("time_to_fill"))
+    if _bool(row.get("is_asap")) and start is None:
+        time_to_fill = 0
     return Job(
         id=row["id"], company_id=row["company_id"], title=row.get("title") or "",
-        description=row.get("description") or "", salary_text=str(row.get("salary") or ""),
-        location=row.get("location") or "", work_type=row.get("work_type") or "",
-        employment_type=_first(row, "proposed_employment_type", "employment_type", default=""),
+        description=row.get("description") or "", salary_text=salary,
+        location=row.get("location") or "", work_type=arrangements,
+        employment_type=employment,
         is_relocation_covered=_bool(row.get("is_relocation_covered")),
         skills=_list(row.get("skills")),
-        status=row.get("status") or "open", is_paused=bool(_bool(row.get("is_paused"))),
+        status=_posting_status(row), is_paused=bool(_bool(row.get("is_paused"))),
         posted_date=parse_date(row.get("posted_date")),
-        time_to_fill_days=parse_days(row.get("time_to_fill")),
-        start_date=parse_date(_first(row, "proposed_start_date", "start_date")),
+        time_to_fill_days=time_to_fill,
+        start_date=start,
         min_education=req.get("min_education"),
         required_languages=_list(req.get("required_languages") or req.get("languages_required")),
         required_certifications=_names(req.get("required_certifications") or req.get("certifications_required")),
         requires_us_work_authorization=_bool(req.get("us_work_authorization_required")) is not False,
         sponsorship_available=bool(_bool(req.get("sponsorship_available"))),
+        job_level=[str(x) for x in _list(row.get("job_level"))],
     )
 
 
