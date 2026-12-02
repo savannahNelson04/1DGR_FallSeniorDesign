@@ -90,6 +90,7 @@ class Job:
     required_certifications: list[str] = field(default_factory=list)
     requires_us_work_authorization: bool = True
     sponsorship_available: bool = False
+    job_level: list[str] = field(default_factory=list)
 
 
 @dataclass
