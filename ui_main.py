@@ -4,7 +4,7 @@ Opens on the Job <-> Candidate page.
 Three tabs across the top:
     Job <-> Candidate      pick a candidate or a job posting, press Match
     Candidate <-> Company  pick a candidate or a company, press Match
-    Admin                  blank for now
+    Admin                  view and change the matching weights, with a change history
 "Candidate Info" and "Job Info" buttons open in new windows
 
 Run with:
@@ -41,7 +41,7 @@ FONT_SMALL = (FONT_SANS, 10)
 FONT_TABLE_HEADING = (FONT_SANS, 11, "bold")
 
 
-def make_button(parent, text, command, active=False):
+def make_button(parent, text, command, active=False, pady=10):
     """Bordered chip button, like the site's filter/tab controls.
     'active' switches to a pale accent fill so a toggle can show
     which view is currently selected."""
@@ -54,7 +54,7 @@ def make_button(parent, text, command, active=False):
                       highlightbackground=border_color,
                       highlightcolor=border_color)
     lbl = tk.Label(frame, text=text, bg=bg, fg=fg,
-                   font=FONT_BODY, padx=16, pady=10, anchor="center")
+                   font=FONT_BODY, padx=16, pady=pady, anchor="center")
     lbl.pack(fill="both", expand=True)
 
     def _click(e):
@@ -123,7 +123,8 @@ def make_tree(parent, columns, height=10):
 def center(win, w, h):
     win.update_idletasks()
     sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-    win.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+    h = min(h, sh - 90)          # never taller than the screen, so buttons stay reachable
+    win.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(0, (sh - h) // 2 - 20)}")
 
 
 # DATA — rankings come from the matching algorithm (matching-algorithm/matching)
@@ -136,7 +137,8 @@ def center(win, w, h):
 # Results stay hidden until Match is pressed.
 class MatchPage(tk.Frame):
     """modes = two dicts, one per toggle button, each with:
-        label, title, subtitle, selector_label, options, rows (function that
+        label, title, note (short "how matching is done" line shown under the
+        toggle), subtitle, selector_label, options, rows (function that
         takes the dropdown choice and returns a list of row tuples, or a
         message string when there is nothing to rank), columns (for
         make_tree), pct_col (index of a column to show with a % sign, or None)"""
@@ -156,6 +158,12 @@ class MatchPage(tk.Frame):
         # Toggle between the two modes (rebuilt so only the active one is shaded)
         self._toggle_row = tk.Frame(self, bg=BG, padx=20, pady=14)
         self._toggle_row.pack(fill="x")
+
+        # Note — one short line on how this mode ranks its results
+        self._note_var = tk.StringVar()
+        tk.Label(self, textvariable=self._note_var, font=FONT_SMALL, bg=BG,
+                 fg=SUBTEXT, anchor="w", justify="left",
+                 wraplength=700).pack(fill="x", padx=20, pady=(0, 10))
 
         # Selector row — picks whose ranked list is being shown
         self._selector_slot = tk.Frame(self, bg=BG, padx=20)
@@ -207,6 +215,7 @@ class MatchPage(tk.Frame):
         for w in self._selector_slot.winfo_children():
             w.destroy()
         m = self._modes[self._mode]
+        self._note_var.set(m.get("note", ""))
         tk.Label(self._selector_slot, text=m["selector_label"], font=FONT_BODY,
                  bg=BG, fg=TEXT).pack(side="left", padx=(0, 8))
         combo = ttk.Combobox(self._selector_slot, textvariable=self._vars[self._mode],
@@ -265,6 +274,8 @@ def build_job_candidate_page(parent, backend):
         {
             "label": "Candidate → Jobs",
             "title": "Ranked Jobs",
+            "note": "Ranked by the set matching algorithm: skills, culture, "
+                    "career trajectory and logistics.",
             "subtitle": "Best-matching job postings for the selected candidate.",
             "selector_label": "Candidate:",
             "options": list(backend.candidate_options),
@@ -280,6 +291,7 @@ def build_job_candidate_page(parent, backend):
         {
             "label": "Job → Candidates",
             "title": "Ranked Candidates",
+            "note": "Ranked by profile completion; ties are broken by match score.",
             "subtitle": "Ranked by profile completion for the selected job posting.",
             "selector_label": "Job posting:",
             "options": list(backend.job_options),
@@ -301,7 +313,9 @@ def build_candidate_company_page(parent, backend):
         {
             "label": "Candidate → Companies",
             "title": "Ranked Companies",
-            "subtitle": "Each company is scored on its best-matching open role.",
+            "note": "Ranked by a weighted match score (weights set on the Admin page); "
+                    "if scores tie, the newest company is on top.",
+            "subtitle": "Highest weighted match score first; ties go to the newest company.",
             "selector_label": "Candidate:",
             "options": list(backend.candidate_options),
             "rows": backend.company_matches_for_candidate,
@@ -310,13 +324,15 @@ def build_candidate_company_page(parent, backend):
                 ("company", "Company", 180),
                 ("industry", "Industry", 130),
                 ("best_role", "Best-Matching Role", 170),
+                ("created", "Company Created", 120),
             ],
             "pct_col": None,
         },
         {
             "label": "Company → Candidates",
             "title": "Ranked Candidates",
-            "subtitle": "Ranked by profile completion for the selected company.",
+            "note": "Ranked by profile completion, then newest candidate first.",
+            "subtitle": "Ranked by profile completion, then newest candidate, for the selected company.",
             "selector_label": "Company:",
             "options": list(backend.company_options),
             "rows": backend.candidates_for_company,
@@ -325,21 +341,104 @@ def build_candidate_company_page(parent, backend):
                 ("candidate_name", "Candidate", 170),
                 ("target_role", "Target Role", 200),
                 ("completion", "Profile Completion", 120),
+                ("created", "Profile Created", 110),
             ],
             "pct_col": 3,
         },
     ])
 
 
-# ADMIN PAGE — blank for now
+# ADMIN PAGE — weights for both matching directions, plus a change history
 class AdminPage(tk.Frame):
-    def __init__(self, parent):
+    def __init__(self, parent, backend):
         super().__init__(parent, bg=BG)
-        box = tk.Frame(self, bg=BG, highlightthickness=1,
-                       highlightbackground=BORDER)
-        box.pack(fill="both", expand=True, padx=20, pady=16)
-        tk.Label(box, text="Admin page (blank for now)", font=FONT_BODY,
-                 bg=BG, fg=SUBTEXT).pack(expand=True)
+        self.backend = backend
+        self._vars = {}      # {set key: {weight name: StringVar}}
+        self._totals = {}    # {set key: Label}
+
+        tk.Label(self, text="Matching weights", font=FONT_H2, bg=BG, fg=TEXT).pack(
+            anchor="w", padx=20, pady=(8, 0))
+        tk.Label(self, text="Each set must total 100%. Saving applies the new weights the next "
+                            "time you press Match.", font=FONT_SMALL, bg=BG, fg=SUBTEXT,
+                 justify="left").pack(anchor="w", padx=20, pady=(0, 6))
+
+        cards = tk.Frame(self, bg=BG)
+        cards.pack(fill="x", padx=20)
+        for i, key in enumerate(self.backend.weight_sets):
+            card = self._build_card(cards, key)
+            card.pack(side="left", fill="both", expand=True,
+                      padx=(0 if i == 0 else 6, 6 if i == 0 else 0))
+
+        self._status = tk.StringVar()
+        tk.Label(self, textvariable=self._status, font=FONT_SMALL, bg=BG, fg=SUBTEXT).pack(
+            anchor="w", padx=20, pady=(2, 0))
+
+        tk.Label(self, text="Change history", font=FONT_H2, bg=BG, fg=TEXT).pack(
+            anchor="w", padx=20, pady=(4, 2))
+        wrap, self._log = make_tree(self, [
+            ("when", "When", 140), ("set", "Weight Set", 160),
+            ("weight", "Weight", 160), ("change", "Changed", 110)], height=5)
+        wrap.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        self._refresh_log()
+
+    def _build_card(self, parent, key):
+        spec = self.backend.weight_sets[key]
+        card = tk.Frame(parent, bg=BG, highlightthickness=1, highlightbackground=BORDER)
+        tk.Label(card, text=spec["title"], font=(FONT_SANS, 12, "bold"), bg=BG, fg=TEXT).pack(
+            anchor="w", padx=12, pady=(6, 3))
+        cur = self.backend.get_weights(key)
+        self._vars[key] = {}
+        for name, label in spec["labels"].items():
+            row = tk.Frame(card, bg=BG)
+            row.pack(fill="x", padx=12, pady=1)
+            tk.Label(row, text=label, font=FONT_BODY, bg=BG, fg=TEXT).pack(side="left")
+            tk.Label(row, text="%", font=FONT_BODY, bg=BG, fg=SUBTEXT).pack(side="right")
+            v = tk.StringVar(value=str(cur[name]))
+            v.trace_add("write", lambda *_a, k=key: self._update_total(k))
+            tk.Entry(row, textvariable=v, width=5, justify="right", font=FONT_BODY,
+                     relief="flat", highlightthickness=1, highlightbackground=BORDER,
+                     highlightcolor=ACCENT_BORDER).pack(side="right", padx=(0, 4))
+            self._vars[key][name] = v
+        self._totals[key] = tk.Label(card, font=FONT_SMALL, bg=BG, anchor="w")
+        self._totals[key].pack(fill="x", padx=12, pady=(3, 0))
+        bar = tk.Frame(card, bg=BG)
+        bar.pack(fill="x", padx=12, pady=(4, 8))
+        make_button(bar, "Save", lambda k=key: self._save(k), pady=3).pack(side="left")
+        make_button(bar, "Reset", lambda k=key: self._reset(k), pady=3).pack(side="left", padx=(6, 0))
+        self._update_total(key)
+        return card
+
+    def _update_total(self, key):
+        try:
+            total = sum(int(v.get().strip() or 0) for v in self._vars[key].values())
+        except ValueError:
+            self._totals[key].configure(text="Total: enter whole numbers", fg="#b3261e")
+            return
+        ok = total == 100
+        self._totals[key].configure(text=f"Total: {total}%" + ("" if ok else "  (must be 100%)"),
+                                    fg=SUBTEXT if ok else "#b3261e")
+
+    def _reset(self, key):
+        """Put the boxes back to the saved weights (does not save anything)."""
+        cur = self.backend.get_weights(key)
+        for name, v in self._vars[key].items():
+            v.set(str(cur[name]))
+        self._status.set("")
+
+    def _save(self, key):
+        new = {n: v.get() for n, v in self._vars[key].items()}
+        ok, msg = self.backend.save_weights(key, new)
+        if not ok:
+            messagebox.showwarning("1DGR Matching", msg)
+            return
+        self._status.set(f"{self.backend.weight_sets[key]['title']}: {msg}")
+        self._refresh_log()
+
+    def _refresh_log(self):
+        for i in self._log.get_children():
+            self._log.delete(i)
+        for n, row in enumerate(self.backend.change_log()):
+            self._log.insert("", "end", values=row, tags=("odd" if n % 2 else "even",))
 
 
 # MAIN WINDOW — tabs for the three pages (opens on Job <-> Candidate)
@@ -351,12 +450,21 @@ class MainApp(tk.Tk):
         self.backend = backend
         self.title("1DGR Matching Algorithm")
         self.configure(bg=BG)
-        self.resizable(False, False)
         apply_treeview_style()
-        center(self, 760, 760)
 
         self._tab = 0  # which page is showing
         self._build()
+
+        # Size the window only after every widget exists, then lock it. (Locking the size
+        # before this left the window at 200x200 on some Macs.)
+        self.update()
+        w = 760
+        h = min(840, self.winfo_screenheight() - 90)
+        x = (self.winfo_screenwidth() - w) // 2
+        y = max(0, (self.winfo_screenheight() - h) // 2 - 20)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.update()
+        self.resizable(False, False)
 
     # Layout
     def _build(self):
@@ -396,7 +504,7 @@ class MainApp(tk.Tk):
         self._pages = [
             build_job_candidate_page(self._page_slot, self.backend),
             build_candidate_company_page(self._page_slot, self.backend),
-            AdminPage(self._page_slot),
+            AdminPage(self._page_slot, self.backend),
         ]
         self._pages[self._tab].pack(fill="both", expand=True)
 
@@ -513,10 +621,15 @@ class JobInfoWindow(tk.Toplevel):
             tree.insert("", "end", tags=("odd" if i % 2 else "even",), values=row)
 
 
+# Show everyone after Match, not just the top 5 — passed to the backend as its
+# top_n limit (set to 5 to go back to a top-5 list)
+SHOW_ALL = 1_000_000
+
+
 # Entry point
 if __name__ == "__main__":
     try:
-        backend = MatchingBackend()
+        backend = MatchingBackend(top_n=SHOW_ALL)
     except Exception as exc:
         root = tk.Tk()
         root.withdraw()
