@@ -2,7 +2,9 @@
 Bridge between the matching algorithm (matching-algorithm/matching) and the UI (ui_main.py).
 
 Loads the dataset once, runs the MatchingEngine, and turns its output into the
-row tuples the UI tables expect. Match scores are used for ranking only and are
+row tuples the UI tables expect. Job <-> Candidate ranking comes from Inesh's engine
+(matching-algorithm/matching, never edited here); Candidate -> Company ranking comes
+from company_matching.py; weights set on the Admin page come from admin_settings.py. Match scores are used for ranking only and are
 never returned in any row, so they never reach the screen.
 
     from ui_matching import MatchingBackend
@@ -11,6 +13,7 @@ never returned in any row, so they never reach the screen.
 """
 from __future__ import annotations
 
+import dataclasses
 import sys
 from datetime import date
 from pathlib import Path
@@ -23,6 +26,10 @@ if str(ALGO_DIR) not in sys.path:
 
 from matching import MatchingEngine, load_dataset  # noqa: E402
 from matching.normalize import title_level        # noqa: E402
+from matching.config import MatchConfig           # noqa: E402
+
+import company_matching                           # noqa: E402
+from admin_settings import WeightStore            # noqa: E402
 
 # The algorithm's copy of the sample data includes the gate fields it needs
 # (FCRA consent, job search status, ...), which the top-level sample/ folder lacks.
@@ -33,6 +40,21 @@ DATA_DIR = ALGO_DIR / "data" / "sample"
 AS_OF: Optional[date] = date(2026, 10, 22)
 
 TOP_N = 5
+
+SETTINGS_FILE = ROOT / "admin_settings.json"
+
+# Names shown on the Admin page for the engine's categories (any other name is shown as-is).
+JOB_CANDIDATE_LABELS = {"skills": "Skills & Qualifications", "culture": "Values & Culture",
+                        "trajectory": "Career Trajectory", "logistics": "Logistics"}
+
+
+def _whole_percents(weights: dict) -> dict:
+    """{name: 0.35} -> {name: 35}, adjusted so the whole numbers total exactly 100."""
+    out = {k: round(v * 100) for k, v in weights.items()}
+    diff = 100 - sum(out.values())
+    if diff and out:
+        out[max(out, key=out.get)] += diff
+    return out
 
 SENIORITY_LABELS = {0: "Intern", 1: "Entry", 2: "Mid", 3: "Senior", 4: "Lead / Manager"}
 
@@ -64,12 +86,48 @@ def _unique_labels(pairs):
     return dict(sorted(out.items(), key=lambda kv: kv[0].lower()))
 
 
+# "Date added" comes from created_at in users.csv (matched by user_id). These field names
+# are only a backup; if no date is found, the order in the data is used (last = newest).
+ADDED_FIELDS = ("created_at", "created", "date_added", "added_at", "created_date",
+                "created_on", "registered_at", "signup_date")
+
+
+def _load_created_at(data_dir) -> dict:
+    """{user id: created_at text} read from users.csv (the loader does not keep it)."""
+    import csv
+    for p in (Path(data_dir) / "csv" / "users.csv", Path(data_dir) / "users.csv"):
+        if p.exists():
+            with open(p, newline="", encoding="utf-8-sig") as f:
+                return {(r.get("id") or r.get("user_id") or "").strip(): (r.get("created_at") or "").strip()
+                        for r in csv.DictReader(f)}
+    return {}
+
+
 class MatchingBackend:
     def __init__(self, data_dir: Union[str, Path] = DATA_DIR, as_of: Optional[date] = AS_OF,
-                 top_n: int = TOP_N):
+                 top_n: int = TOP_N, settings_file: Union[str, Path] = SETTINGS_FILE):
         self.data = load_dataset(data_dir)
-        self.engine = MatchingEngine(self.data, as_of=as_of)
+        self.as_of = as_of
         self.top_n = top_n
+
+        # Job <-> Candidate: the starting weights and category names are read from the
+        # engine's own MatchConfig, so if Inesh changes them the Admin page follows.
+        base = MatchConfig().category_weights
+        self.weight_sets = {
+            "job_candidate": {
+                "title": "Job ↔ Candidate",
+                "labels": {k: JOB_CANDIDATE_LABELS.get(k, k.replace("_", " ").title()) for k in base},
+                "defaults": _whole_percents(base),
+            },
+            "candidate_company": {
+                "title": "Candidate ↔ Company",
+                "labels": dict(company_matching.LABELS),
+                "defaults": dict(company_matching.WEIGHTS),
+            },
+        }
+        self.store = WeightStore(self.weight_sets, settings_file)
+        self.engine = self._build_engine()
+        self._created = _load_created_at(data_dir)     # for "newest first" ordering
 
         d = self.data
         self.candidate_options = _unique_labels(
@@ -83,6 +141,27 @@ class MatchingBackend:
             [(jid, _job_label(j)) for jid, j in d.jobs.items() if self.engine._job_gate[jid].passed])
         self.company_options = _unique_labels(
             [(uid, co.name or uid[:8]) for uid, co in d.companies.items()])
+
+    # ------------------------------------------------------------ admin weights
+    def _build_engine(self):
+        """The engine with the saved Job <-> Candidate weights; every other setting is
+        whatever MatchConfig defines."""
+        w = self.store.get("job_candidate")
+        cfg = dataclasses.replace(MatchConfig(), category_weights={k: v / 100 for k, v in w.items()})
+        return MatchingEngine(self.data, cfg, as_of=self.as_of)
+
+    def get_weights(self, key: str) -> dict:
+        return self.store.get(key)
+
+    def change_log(self) -> list:
+        return self.store.change_log()
+
+    def save_weights(self, key: str, new: dict):
+        """Returns (ok, message). A saved Job <-> Candidate change rebuilds the engine."""
+        ok, msg = self.store.save(key, new)
+        if ok and key == "job_candidate":
+            self.engine = self._build_engine()
+        return ok, msg
 
     # ------------------------------------------------------------ profile completion
     @staticmethod
@@ -98,10 +177,11 @@ class MatchingBackend:
         ]
         return round(100 * sum(filled) / len(filled))
 
-    def _candidate_row(self, rank, cid):
+    def _candidate_row(self, rank, cid, show_created=False):
         c = self.data.candidates[cid]
         role = c.target_roles[0] if c.target_roles else ""
-        return (rank, c.display_name, role, self.profile_completion(c))
+        row = (rank, c.display_name, role, self.profile_completion(c))
+        return row + (self._created_text(c),) if show_created else row
 
     def _rank_by_completion(self, scores: dict) -> list:
         """scores = {candidate_id: best match score}. Company side ranks by profile
@@ -109,6 +189,30 @@ class MatchingBackend:
         order = sorted(scores, key=lambda cid: (-self.profile_completion(self.data.candidates[cid]),
                                                 -scores[cid], cid))
         return [self._candidate_row(i, cid) for i, cid in enumerate(order[:self.top_n], 1)]
+
+    def _created_text(self, obj) -> str:
+        """Date the profile / company was created, as YYYY-MM-DD."""
+        return self._added_key(obj)[:10]
+
+    def _added_key(self, obj) -> str:
+        """Sortable 'date added' text for a candidate / company ('' if unknown)."""
+        v = self._created.get(getattr(obj, "user_id", None) or "")
+        if v:
+            return v
+        for f in ADDED_FIELDS:
+            v = getattr(obj, f, None)
+            if v:
+                return v.isoformat() if hasattr(v, "isoformat") else str(v)
+        return ""
+
+    def _rank_by_completion_newest(self, cids) -> list:
+        """Company -> Candidates: profile completion first (highest on top), then the
+        newest candidate first. No match score is used."""
+        newest_first = list(reversed(list(cids)))        # fallback: later in the data = newer
+        newest_first.sort(key=lambda cid: self._added_key(self.data.candidates[cid]), reverse=True)
+        order = sorted(newest_first,                      # stable: keeps newest-first within ties
+                       key=lambda cid: -self.profile_completion(self.data.candidates[cid]))
+        return [self._candidate_row(i, cid, show_created=True) for i, cid in enumerate(order[:self.top_n], 1)]
 
     def _gate_message(self, cid) -> Optional[str]:
         g = self.engine.candidate_gate(cid)
@@ -140,23 +244,17 @@ class MatchingBackend:
 
     # ------------------------------------------------------------ Candidate <-> Company
     def company_matches_for_candidate(self, label: str) -> Rows:
-        """(rank, company, industry, best_matching_role): each company is placed by its
-        best-matching open role."""
+        """(rank, company, industry, best_matching_role, created), ranked by company_matching."""
         cid = self.candidate_options[label]
         msg = self._gate_message(cid)
         if msg:
             return msg
-        rows, seen = [], set()
-        for r in self.engine.ranked_results_for_candidate(cid):   # already best-first
-            j = self.data.jobs[r.job_id]
-            if j.company_id in seen:
-                continue
-            seen.add(j.company_id)
-            co = self.data.companies.get(j.company_id)
-            rows.append((len(rows) + 1, co.name if co else "", co.industry if co else "", j.title))
-            if len(rows) == self.top_n:
-                break
-        return rows or "No eligible companies for this candidate."
+        ranked = company_matching.rank_companies(
+            self.engine, self.data, cid, self.store.get("candidate_company"), self._added_key)
+        rows = [(i, self.data.companies[u].name, self.data.companies[u].industry, role,
+                 self._created_text(self.data.companies[u]))
+                for i, (u, role) in enumerate(ranked[:self.top_n], 1)]
+        return rows or "No companies available."
 
     def candidates_for_company(self, label: str) -> Rows:
         """(rank, candidate_name, target_role, completion_pct): candidates eligible for at
@@ -166,13 +264,11 @@ class MatchingBackend:
                 if j.company_id == uid and self.engine._job_gate[j.id].passed]
         if not jobs:
             return "This company has no open job postings to match against."
-        scores = {}
+        eligible = []
         for c in self.data.candidates.values():
-            for j in jobs:
-                r = self.engine.score_pair(c, j)
-                if r and r.score > scores.get(c.profile_id, -1):
-                    scores[c.profile_id] = r.score
-        return self._rank_by_completion(scores) or "No eligible candidates for this company."
+            if any(self.engine.score_pair(c, j) for j in jobs):
+                eligible.append(c.profile_id)
+        return self._rank_by_completion_newest(eligible) or "No eligible candidates for this company."
 
     # ------------------------------------------------------------ info windows
     def candidate_info_rows(self) -> list:
