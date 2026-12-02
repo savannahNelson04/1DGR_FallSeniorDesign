@@ -50,11 +50,21 @@ class JobFeatures:
     min_edu_rank: Optional[int]
     languages: set
     certifications: set
-    employment_type: str
+    employment_types: set
     industry: str
     company_values: set
     company_tokens: list
     company_metros: set
+    levels: list = field(default_factory=list)
+
+
+def _list_values(text) -> list:
+    return [v for v in (N.clean(x) for x in str(text or "").split(",")) if v]
+
+
+# job_level labels on the same 0-4 scale as N.title_level
+_JOB_LEVELS = {"intern": 0, "entry level": 1, "entry-level": 1, "new grad": 1, "junior": 1, "mid": 2, "mid-level": 2,
+               "senior": 3, "staff/lead": 3, "staff": 3, "lead": 3, "manager": 4, "director": 4, "vp": 4}
 
 
 def candidate_features(c: Candidate, as_of: date) -> CandidateFeatures:
@@ -64,7 +74,7 @@ def candidate_features(c: Candidate, as_of: date) -> CandidateFeatures:
     highest = N.education_rank(c.highest_education)
     edu_rank = max([r for r in [highest] + done if r is not None], default=None)
 
-    if N.clean(c.employment_type) == "internship":
+    if set(_list_values(c.employment_type)) == {"internship"}:
         seniority = 0
     else:
         seniority = vocab.EXPERIENCE_LEVEL.get((c.experience or "").upper())
@@ -96,12 +106,17 @@ def candidate_features(c: Candidate, as_of: date) -> CandidateFeatures:
 
 def job_features(j: Job, co: Optional[Company], cfg: MatchConfig) -> JobFeatures:
     level = N.title_level(j.title)
+    levels = sorted({_JOB_LEVELS[k] for k in _list_values(",".join(j.job_level)) if k in _JOB_LEVELS})
+    if levels:
+        level = levels[0]
+    else:
+        levels = [level]
     metro = N.metro(j.location)
     is_remote = N.clean(j.work_type) == "remote" or metro == "remote"
     deadline = j.start_date
     if deadline is None and j.posted_date and j.time_to_fill_days is not None:
         deadline = j.posted_date + timedelta(days=j.time_to_fill_days)
-    emp = N.clean(j.employment_type) or ("internship" if level == 0 else "")
+    emp = set(_list_values(j.employment_type)) or ({"internship"} if level == 0 else set())
     skills = N.skill_set(j.skills)
     return JobFeatures(
         title=j.title,
@@ -115,11 +130,12 @@ def job_features(j: Job, co: Optional[Company], cfg: MatchConfig) -> JobFeatures
         min_edu_rank=N.education_rank(j.min_education),
         languages=N.value_set(j.required_languages),
         certifications=N.value_set(j.required_certifications),
-        employment_type=emp,
+        employment_types=emp,
         industry=N.clean(co.industry) if co else "",
         company_values=N.value_set(co.core_values) if co else set(),
         company_tokens=N.tokens(f"{co.mission_statement} {co.why_us}") if co else [],
         company_metros={m for m in (N.metro(x) for x in ([co.headquarters] + co.locations)) if m} if co else set(),
+        levels=levels,
     )
 
 
@@ -241,15 +257,17 @@ def score_trajectory(cf: CandidateFeatures, jf: JobFeatures, cfg: MatchConfig) -
         f.append(FactorScore("target_role", None, "No target roles listed"))
 
     if cf.seniority is not None:
-        gap = abs(jf.level - cf.seniority)
+        gap = min(abs(l - cf.seniority) for l in jf.levels)
         f.append(FactorScore("seniority", {0: 1.0, 1: 0.6, 2: 0.2}.get(gap, 0.0),
                              "Seniority fits" if gap == 0 else f"Seniority differs by {gap} level(s)"))
     else:
         f.append(FactorScore("seniority", None, "No experience level"))
 
     if cf.last_role_level is not None:
-        step = jf.level - cf.last_role_level
-        s = {0: 1.0, 1: 1.0, 2: 0.5, -1: 0.6}.get(step, 0.3 if step < -1 else 0.2)
+        def _step_score(st):
+            return {0: 1.0, 1: 1.0, 2: 0.5, -1: 0.6}.get(st, 0.3 if st < -1 else 0.2)
+        step = max((l - cf.last_role_level for l in jf.levels), key=lambda st: (_step_score(st), -abs(st)))
+        s = _step_score(step)
         f.append(FactorScore("role_level", s, "Natural next step" if step in (0, 1) else f"Role is {step:+d} level(s) from last role"))
     else:
         f.append(FactorScore("role_level", None, "No work history"))
@@ -268,13 +286,15 @@ def score_logistics(c: Candidate, cf: CandidateFeatures, j: Job, jf: JobFeatures
     f = []
     # Work type: arrangement and employment type
     parts = []
-    a = _ARRANGEMENT.get((N.clean(c.work_type), N.clean(j.work_type)))
-    if a is not None:
-        parts.append(a)
-    if N.clean(c.employment_type) and jf.employment_type:
-        parts.append(1.0 if N.clean(c.employment_type) == jf.employment_type else 0.0)
+    scores = [_ARRANGEMENT.get((ca, ja)) for ca in _list_values(c.work_type) for ja in _list_values(j.work_type)]
+    scores = [x for x in scores if x is not None]
+    if scores:
+        parts.append(max(scores))
+    c_emp = set(_list_values(c.employment_type))
+    if c_emp and jf.employment_types:
+        parts.append(1.0 if c_emp & jf.employment_types else 0.0)
     f.append(FactorScore("work_type", sum(parts) / len(parts) if parts else None,
-                         f"Wants {c.work_type or '?'} {c.employment_type or ''}; job is {j.work_type or '?'} {jf.employment_type or ''}".strip()))
+                         f"Wants {c.work_type or '?'} {c.employment_type or ''}; job is {j.work_type or '?'} {', '.join(sorted(jf.employment_types))}".strip()))
 
     # Location / willing to relocate
     if jf.is_remote:
