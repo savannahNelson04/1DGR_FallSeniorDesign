@@ -55,6 +55,10 @@ def _read_table(folder: Path, name: str) -> list[dict]:
         if cp.exists():
             with open(cp, newline="", encoding="utf-8") as fh:
                 return [{k: _decode(v) for k, v in row.items()} for row in csv.DictReader(fh)]
+    # Fallback: a suffixed export such as student_profiles_1000.csv sitting in the folder itself.
+    for cp in sorted(folder.glob(f"{name}_*.csv")):
+        with open(cp, newline="", encoding="utf-8") as fh:
+            return [{k: _decode(v) for k, v in row.items()} for row in csv.DictReader(fh)]
     return []
 
 
@@ -94,7 +98,7 @@ def _names(items) -> list[str]:
     """Lists may hold strings or {'name': ...} objects (awards, certifications)."""
     out = []
     for x in _list(items):
-        out.append(x.get("name", "") if isinstance(x, dict) else str(x))
+        out.append((x.get("name") or x.get("title") or "") if isinstance(x, dict) else str(x))
     return [x for x in out if x]
 
 
@@ -217,11 +221,18 @@ def _candidate(row: dict, edu: list[EducationEntry]) -> Candidate:
     for w in _list(row.get("work_history")):
         if not isinstance(w, dict):
             continue
-        end_raw = str(w.get("end") or "").strip().lower()
-        work.append(WorkEntry(title=w.get("title", ""), description=w.get("description", ""),
-                              start=parse_date(w.get("start")), end=parse_date(w.get("end")),
-                              is_current=end_raw in ("present", "current", "")))
+        # Schema 11.12 uses jobTitle / dateStarted / dateEnded / ongoing; older exports use title / start / end.
+        start, end = _first(w, "start", "dateStarted"), _first(w, "end", "dateEnded")
+        end_raw = str(end or "").strip().lower()
+        ongoing = _bool(w.get("ongoing"))
+        work.append(WorkEntry(title=_first(w, "title", "jobTitle", default=""), description=w.get("description") or "",
+                              start=parse_date(start), end=parse_date(end),
+                              is_current=ongoing if ongoing is not None else end_raw in ("present", "current", "")))
     arrangement, employment = _arrangement_and_employment(row)
+    # Schema 11.12 has no certifications column: they are awards entries with type "certification".
+    certs = _first(row, "proposed_certifications", "certifications")
+    if certs is None:
+        certs = [a for a in _list(row.get("awards")) if isinstance(a, dict) and a.get("type") == "certification"]
     target = _annual(row.get("pay_type"), row.get("pay_min"))
     if target is None:
         target = _num(row.get("target_compensation"))
@@ -247,7 +258,7 @@ def _candidate(row: dict, edu: list[EducationEntry]) -> Candidate:
         hard_skills=_list(row.get("hard_skills")),
         soft_skills=_list(row.get("soft_skills")),
         languages=_list(row.get("languages")),
-        certifications=_names(_first(row, "proposed_certifications", "certifications")),
+        certifications=_names(certs),
         achievements=_names(row.get("achievements")),
         awards=_names(row.get("awards")),
         target_roles=_list(row.get("target_roles")),
@@ -265,7 +276,8 @@ def _company(row: dict) -> Company:
     return Company(user_id=row["user_id"], name=row.get("company_name") or "", industry=row.get("industry") or "",
                    headquarters=row.get("headquarters") or "", locations=locs,
                    core_values=_list(row.get("core_values")),
-                   mission_statement=row.get("mission_statement") or "", why_us=row.get("why_us") or "")
+                   mission_statement=row.get("mission_statement") or "", why_us=row.get("why_us") or "",
+                   created_at=str(row.get("created_at") or ""))
 
 
 def _job(row: dict) -> Job:

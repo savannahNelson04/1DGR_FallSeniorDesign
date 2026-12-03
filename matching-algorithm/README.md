@@ -1,7 +1,7 @@
 # Candidate ↔ Job Matching Algorithm
 
 Python implementation of the **Candidate ↔ Job Match Score** diagram. It ranks jobs for a candidate (and candidates for a job)
-using the 1DGR sample data in `data/sample`.
+using the 1DGR sample data: the three CSV files in `../data`.
 
 ```
 Step 1: Must pass  ──►  Skills & Qualifications 35%  ┐
@@ -17,26 +17,23 @@ Requires **Python 3.9+**. The algorithm uses only the standard library; `pytest`
 
 ```bash
 # Ranked jobs for a candidate (what the candidate sees: no scores)
-python -m matching rank --data data/sample --candidate "Priya Ibrahim"
+python -m matching rank --data ../data --candidate "Rahul Schmidt"
 
 # Same list with scores and category breakdowns (team use only)
-python -m matching rank --data data/sample --candidate "Priya Ibrahim" --internal
+python -m matching rank --data ../data --candidate "Rahul Schmidt" --internal
 
 # Ranked candidates for one job (company view); use the first characters of a job ID
-python -m matching candidates --data data/sample --job 9152dab8
+python -m matching candidates --data ../data --job 26997179
 
 # Score every eligible pair and store the results
-python -m matching run --data data/sample --out results/match_results.csv
-
-# Check the planted test cases in expected_matches
-python -m matching evaluate --data data/sample --as-of 2026-10-22
+python -m matching run --data ../data --out results/match_results.csv
 
 # Run the tests
 pip install pytest
 python -m pytest
 ```
 
-Use `--as-of 2026-10-22` for repeatable results on the sample data. That is the date it was generated for; availability and
+Use `--as-of 2026-11-12` for repeatable results on the sample data. That is the date of its last timestamps; availability and
 fill dates are compared against it. Without `--as-of`, today's date is used.
 
 ## Code layout
@@ -52,7 +49,7 @@ fill dates are compared against it. Without `--as-of`, today's date is used.
 | `matching/loader.py` | The only file that knows 1DGR field names. Replace or extend it when real data arrives. |
 | `matching/store.py` | Writes stored results (CSV or JSON) with scores and per-factor breakdowns. |
 | `matching/evaluate.py` | Checks results against `expected_matches`. |
-| `tests/` | Unit tests plus a full run on the sample data. |
+| `tests/` | Unit tests. The planted-case run in `test_sample_data.py` is skipped unless a `data/sample` folder with `expected_matches` exists. |
 
 ## How scoring works
 
@@ -107,7 +104,7 @@ from matching import MatchConfig, MatchingEngine, load_dataset
 
 cfg = MatchConfig(version="sponsor-v2",
                   category_weights={"skills": 0.40, "culture": 0.20, "trajectory": 0.20, "logistics": 0.20})
-engine = MatchingEngine(load_dataset("data/sample"), config=cfg)
+engine = MatchingEngine(load_dataset("../data"), config=cfg)
 for job in engine.rank_jobs(candidate_id, top_n=5):
     print(job.rank, job.title, job.company_name)
 ```

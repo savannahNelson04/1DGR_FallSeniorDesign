@@ -1,0 +1,39 @@
+{
+  "weights": {
+    "job_candidate": {
+      "skills": 35,
+      "culture": 65,
+      "trajectory": 0,
+      "logistics": 0
+    },
+    "candidate_company": {
+      "trajectory": 40,
+      "logistics": 25,
+      "culture": 20,
+      "skills": 15
+    }
+  },
+  "log": [
+    {
+      "when": "2026-12-02 18:50:37",
+      "set": "Job \u2194 Candidate",
+      "weight": "Logistics",
+      "old": 20,
+      "new": 0
+    },
+    {
+      "when": "2026-12-02 18:50:37",
+      "set": "Job \u2194 Candidate",
+      "weight": "Career Trajectory",
+      "old": 20,
+      "new": 0
+    },
+    {
+      "when": "2026-12-02 18:50:37",
+      "set": "Job \u2194 Candidate",
+      "weight": "Values & Culture",
+      "old": 25,
+      "new": 65
+    }
+  ]
+}

@@ -8,7 +8,7 @@ from company_matching.py; weights set on the Admin page come from admin_settings
 never returned in any row, so they never reach the screen.
 
     from ui_matching import MatchingBackend
-    backend = MatchingBackend()          # loads matching-algorithm/data/sample
+    backend = MatchingBackend()          # loads the CSV files in data/
     backend.job_matches_for_candidate("Riley Chen (0136efea)")
 """
 from __future__ import annotations
@@ -31,13 +31,13 @@ from matching.config import MatchConfig           # noqa: E402
 import company_matching                           # noqa: E402
 from admin_settings import WeightStore            # noqa: E402
 
-# The algorithm's copy of the sample data includes the gate fields it needs
-# (FCRA consent, job search status, ...), which the top-level sample/ folder lacks.
-DATA_DIR = ALGO_DIR / "data" / "sample"
+# The schema 11.12 sample files in data/: student_profiles_1000.csv,
+# company_profiles_500.csv and job_postings_1000.csv.
+DATA_DIR = ROOT / "data"
 
-# The sample data was generated for this date (availability / fill dates are
+# The sample data's last timestamps are from this date (availability / fill dates are
 # compared against it). Set to None to score as of today once real data is used.
-AS_OF: Optional[date] = date(2026, 10, 22)
+AS_OF: Optional[date] = date(2026, 11, 12)
 
 TOP_N = 5
 

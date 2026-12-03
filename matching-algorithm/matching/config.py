@@ -55,7 +55,7 @@ class MatchConfig:
 
     # ---- Step 1: must pass ----------------------------------------------------
     # Job search statuses that count as "searching". Anything else fails the gate.
-    searching_statuses: frozenset = frozenset({"actively looking", "open to offers"})
+    searching_statuses: frozenset = frozenset({"actively looking", "open to offers", "industry professional"})
     # Residency values treated as authorized to work in the US without sponsorship.
     authorized_residency: frozenset = frozenset({"CITIZEN", "PERMANENT_RESIDENT"})
     # If True, VISA_HOLDER / OTHER candidates only pass for jobs that offer sponsorship

@@ -66,6 +66,7 @@ class Company:
     core_values: list[str] = field(default_factory=list)
     mission_statement: str = ""
     why_us: str = ""
+    created_at: str = ""                                  # ISO text; used for "newest first" ordering
 
 
 @dataclass

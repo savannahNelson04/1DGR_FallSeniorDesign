@@ -46,15 +46,15 @@ Type in terminal : python3 ui_main.py
 
 ## To change sample data 
 
-The algorithm currently loads the CSV files in matching-algorithm/data/sample/csv/: 100 students, 100 companies and 192 job postings (sample data, not real 1DGR data). It reads student_profiles.csv, job_postings.csv, company_profiles.csv, student_higher_education.csv, users.csv and expected_matches.csv.
+The algorithm currently loads the three CSV files in the data/ folder: student_profiles_1000.csv (1000 students), company_profiles_500.csv (500 companies) and job_postings_1000.csv (1000 job postings). This is sample data, not real 1DGR data.
 
 To use different data, there is no page for it. Open ui_matching.py and change:
 
 python
-DATA_DIR = ALGO_DIR / "data" / "sample"     folder of CSV files to load
-AS_OF = date(2026, 10, 22)                  set to None when using real data
+DATA_DIR = ROOT / "data"                    folder of CSV files to load
+AS_OF = date(2026, 11, 12)                  set to None when using real data
 
-The folder needs at least student_profiles.csv and job_postings.csv. Use matching-algorithm/data/sample, not the top-level sample/ folder, which is missing fields the must-pass check needs.
+The folder needs at least a student profiles file and a job postings file, named student_profiles.csv and job_postings.csv or with a suffix such as student_profiles_1000.csv.
 
 
 ## Main files 
@@ -64,3 +64,4 @@ ui_matching.py: connects the app to the matching code, and sets the data folder
 company_matching.py: Candidate to Company ranking
 admin_settings.py: saves weights and the change history
 matching-algorithm/matching/: the scoring engine and data loader
+data/: the sample CSV files the app loads
